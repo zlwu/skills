@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`hc-workers` is a skill: `hc-workers/SKILL.md` plus the `hcs` script. It lets an agent outside hc
+`hc-workers` is a skill: `hc-workers/SKILL.md` plus the `hcs.py` script. It lets an agent outside hc
 hand sub-tasks to pig / pi / Claude Code / Codex terminals, one herdr tab per worker.
 `docs/hc-workers/NOTES.md` holds the decisions and the verified facts behind it.
 
@@ -30,9 +30,9 @@ hand sub-tasks to pig / pi / Claude Code / Codex terminals, one herdr tab per wo
 
 ## Conventions
 
-- `hcs` is one file, standard library only.
+- `hcs.py` is one file, standard library only.
 - Its output is read by a model: one line per fact, no terminal screens on stdout.
-- Command syntax lives in `hcs --help`; `SKILL.md` keeps the loop, the judgement and the failure
+- Command syntax lives in `hcs.py --help`; `SKILL.md` keeps the loop, the judgement and the failure
   branches.
 - `hc` options come before the program arguments, in `hcs` as everywhere else.
 - `--help` and the docs go stale: verify a behaviour, then update `docs/hc-workers/NOTES.md`.

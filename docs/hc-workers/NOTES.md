@@ -22,6 +22,8 @@ Re-verify before relying on a row: hc and the agents change.
 - A worker's `cwd` is required; the agent defaults to pig. `--model` and `--effort` reach the agent
   only when given.
 - A worker's one-line summary (`hc send` to the root) is best effort; the result file is the answer.
+- The script keeps its `.py` extension (`scripts/hcs.py`): some sandboxed runners only execute files
+  with a known extension. `hcs` stays the command name in prose and `--help` output.
 
 ## Verified facts
 

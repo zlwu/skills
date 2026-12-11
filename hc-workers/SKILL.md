@@ -9,7 +9,7 @@ description: Run sub-tasks in parallel by delegating them to pig / Claude Code /
 session appears in herdr as one space with one tab per subagent.
 
 Command syntax, flags, the task book format and exit codes live in `hcs --help`. Run
-`<this skill's directory>/scripts/hcs --help` before the first `hcs` call of a session, and again
+`<this skill's directory>/scripts/hcs.py --help` before the first `hcs` call of a session, and again
 whenever a flag or an error code is unclear. This file is the loop and the judgement around it.
 
 ## Before you start
