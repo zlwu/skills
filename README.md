@@ -1,0 +1,48 @@
+# hc-workers
+
+An agent skill for delegating sub-tasks to other coding agents, each running as a real terminal
+that stays alive and can be watched, attached to and steered by a person.
+
+`hcs` (the script in this skill) starts one `hc` terminal per sub-task, delivers a task book,
+waits, and collects the result. In the herdr GUI the session appears as one space with one tab per
+worker. The orchestrating agent stays outside hc and drives everything through `hcs`.
+
+Workers can be pig, pi, Claude Code or Codex. They run with permissions bypassed; the orchestrator
+reviews scope, acceptance and results before merging anything.
+
+## Requirements
+
+- `hc` (herdr-core) 0.1.23 or later on PATH. The herdr GUI is optional.
+- `python3` (standard library only).
+- At least one worker agent on PATH: `pig`, `pi`, `claude` or `codex`.
+- Workers reach their models over the network. `--sandbox` restricts where a worker can write, not
+  its network access.
+
+## Install
+
+```
+npx skills add zlwu/skills --skill hc-workers
+```
+
+or link the skill folder into an agent's skills directory:
+
+```
+ln -s "$PWD/hc-workers" ~/.agents/skills/hc-workers
+```
+
+pig and pi read `~/.agents/skills/`, Claude Code reads `~/.claude/skills/`, Codex reads
+`~/.codex/skills/`.
+
+## Use
+
+Ask your agent to split work into parallel sub-tasks (拆任务 / 并行 / 子任务 / swarm). The skill
+body is `hc-workers/SKILL.md`; command syntax lives in `hc-workers/scripts/hcs --help`.
+
+## Development
+
+`docs/hc-workers/NOTES.md` holds the decisions and the verified facts behind it, `AGENTS.md` holds
+the working rules for this repository. Neither is part of the installed skill.
+
+## License
+
+MIT
