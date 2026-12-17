@@ -35,8 +35,9 @@ pig and pi read `~/.agents/skills/`, Claude Code reads `~/.claude/skills/`, Code
 
 ## Use
 
-Ask your agent to split work into parallel sub-tasks (拆任务 / 并行 / 子任务 / swarm). The skill
-body is `hc-workers/SKILL.md`; command syntax lives in `hc-workers/scripts/hcs.py --help`.
+Ask your agent to split work into parallel sub-tasks (拆任务 / 并行 / 子任务 / swarm). Skill
+triggers and judgement live in `hc-workers/SKILL.md`; the self-contained workflow and command
+reference live in `hc-workers/scripts/hcs --help`.
 
 ## Development
 

@@ -39,24 +39,93 @@ SANDBOX_PROFILE = (
 )
 
 
-HELP = """hcs - orchestrate subagents in hc terminals. One line of output per fact.
-Exit: 0 ok, 1 error, 2 not ready / blocked / review or merge failed.
+HELP = """hcs - orchestrate subagents (pig, claude, codex, pi) in live hc terminals.
+Workers run unattended with permissions bypassed; hcs + hc are the control plane.
+Output: one line per fact (no terminal screens). State & results: /tmp/hc-sub/<sid>/
+Exit: 0 ok, 1 error, 2 not-ready / missing result / review or merge failed.
 
-  hcs open <name> [--space <id>]               prints a unique session id <name>-<4hex>, used by all others
-  hcs spawn <sid> <n> <cwd> [--agent pig|claude|codex|pi] [--model <m>] [--effort <low|high|...>] [--read-only] [--sandbox] [--timeout S]
-  hcs ls <sid>                                  one line per terminal: state and turn
-  hcs wait <sid> <all|any|n> [--timeout S]     worker lines end with result=ok|missing
+Strategy (stay thin, orchestrate in waves):
+  - Use hcs for multi-file edits, deep analysis, or token-heavy work (do 1-line edits directly).
+  - Keep main context light: inspect only directory layout, `git status` / `git diff --stat`, and
+    worker summaries; offload codebase/log reading to --read-only recon workers (`file:line` briefs
+    and test commands). Fix worker failures via `hcs send`, not manual edits in the main agent.
+  - Decompose into dependency waves (DAG): run read-only recon immediately if needed; confirm
+    ambiguous goals or large/high-risk write plans with the user once before spawning write waves.
+  - Each task must be self-contained: put interface contracts, file pointers, and upstream outputs
+    in `## goal`; parallel write tasks need disjoint scopes or separate `git worktree`s + branches.
+
+Workflow (repeat steps 2-6 per wave):
+  1. Open:    hcs open <name>  -> capture <sid> (used by all commands below).
+  2. Prepare: write tasks require a git working tree (outside git, use --read-only); create one
+              `git worktree` and branch per parallel write task in the wave.
+  3. Spawn:   up to 3 workers in parallel, task book on stdin -> done when started=True.
+  4. Wait:    hcs wait <sid> all (or `any`, or `<n>` for one). Timeout is a check-in: collect
+              workers showing done + result=ok, then wait again on the rest.
+  5. Collect: hcs result <sid> <n> (result file is truth; worker `hc send` is best-effort).
+              Run `hcs review <sid> <n>` (and check `git diff --stat`) before committing writes.
+  6. Merge:   in each passing worktree, commit ONLY in-scope paths onto its branch (keep
+              build/test artifacts like __pycache__/ out), then `hcs merge`.
+  7. Close:   hcs close <sid> -> prints `closed`. Deliver one concise final report: outcomes,
+              review results, any out-of-scope paths, remaining worktrees, and open risks.
+
+Commands:
+  hcs open <name> [--space <id>]
+      Create session <name>-<4hex> + root terminal (herdr GUI space unless HCS_NO_GUI=1).
+  hcs spawn <sid> <n> <cwd> [options]   (reads task book on stdin)
+      Start worker <n> (unique task id like 1, 2; not all/any), pass startup gates, send book.
+      --agent pig|claude|codex|pi   worker agent (default: pig)
+      --model <m>                   model name (pig/pi: use provider/model if ambiguous)
+      --effort <level>              thinking/reasoning effort (e.g. low, medium, high)
+      --read-only                   no git repo needed; worker told not to edit; skips git/accept
+      --sandbox                     macOS sandbox-exec: writes limited to <cwd>, /tmp, caches;
+                                    network stays open (sandboxed claude re-trusts each start)
+      --timeout S                   readiness wait in seconds (default: 180)
+  hcs ls <sid>
+      List root and workers: state/status and turn.
+  hcs wait <sid> <all|any|n> [--timeout S]
+      Wait for all/any children or worker <n> (default: 180s). Lines end with result=ok|missing.
+      Keep --timeout under your tool-call timeout (e.g. 15-20 for 30s MCP); re-run to poll.
   hcs result <sid> <n> [--head N|--full]
-  hcs review <sid> <n>                         scope + acceptance command + result file
-  hcs merge <sid> <n> --repo <path> --branch <name>    needs a passing review
+      Read /tmp/hc-sub/<sid>/<n>-<agent>.md (default: --head 40). Exits 2 + fix cmd if empty.
+  hcs review <sid> <n>
+      Check non-empty result file; for write tasks also verify git status paths match scope
+      and run `## accept` via `sh -c` in <cwd>.
+  hcs merge <sid> <n> --repo <path> --branch <name>
+      Re-runs review as gate (refuses on fail), then `git merge --no-ff <branch>` in --repo.
   hcs send <sid> <n> "<text>"
-  hcs close <sid>                              ends the root and its workers
-  hcs sessions                                 live sessions; leftovers are never reclaimed
+      Send follow-up prompt to worker <n>, then `hcs wait` again.
+  hcs close <sid>
+      Kill and remove only hcsub=<sid> terminals; leaves worktrees and /tmp/hc-sub/<sid>/.
+  hcs sessions
+      List live sessions; orphaned sessions are never auto-reclaimed.
 
-spawn reads the task book on stdin (agent defaults to pig):
-  ## goal     fix the 500 in the login endpoint
+Task book (stdin to spawn):
+  hcs spawn <sid> 1 <cwd> <<'EOF'
+  ## goal     fix the 500 in the login endpoint (contracts, file paths, upstream outputs)
   ## accept   pytest tests/test_login.py -q
-  ## scope    src/auth/login.py        (paths, or read-only)
+  ## scope    src/auth/login.py, tests/test_login.py
+  EOF
+
+  - All 3 headings are required (aliases: acceptance, files, 目标, 验收标准, 文件域).
+  - Any other `##` heading ends the section and is dropped; put pointers under `## goal`.
+  - Write tasks: `## accept` runs via `sh -c` in <cwd> (must exit 0); `## scope` is comma-
+    or newline-separated repo-relative paths/dirs (prefix match, no globs, no `./`).
+  - Read-only tasks: use `## scope read-only` or `--read-only` (`## accept` may be prose).
+  - hcs appends guardrails (no nested subagents, no git push, no out-of-scope edits, no
+    global installs) and result-file instructions (<=10-line summary first). Keep <=800 chars.
+
+Recovery:
+  not-ready / blocked       `hc read <addr>` to inspect; send one key at a time with
+                            `hc keys <addr> <key>` and re-read; `hc kill <addr>` if stuck.
+  not-ready exited code=1   Read the printed screen tail (e.g. ambiguous --model on pig/pi).
+  pi stuck in normal TUI    Missing herdr-agent-state extension; rerun on pig/claude/codex.
+  result missing (exit 2)   Run the printed `hcs send` follow-up, then `hcs wait`.
+  review fail (exit 2)      Do not merge; fix via `hcs send` + `wait`, or drop and report.
+  merge untracked conflict  Clean or commit untracked files in --repo, then retry `hcs merge`.
+  unsafe side effect        `hc kill <addr>` at once (git push, rm -rf, global install, $HOME).
+
+Environment:
+  HCS_NO_GUI=1              Omit herdr.space label (keep terminals hidden from herdr GUI).
 """
 
 
@@ -497,10 +566,13 @@ VALUE_OPTS = ("timeout", "head", "model", "effort", "agent", "space", "repo", "b
 
 
 def main(argv):
-    if len(argv) < 2 or argv[1] in ("-h", "--help"):
-        print(HELP)
+    if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
+        print(HELP.rstrip())
         return 0
     cmd, rest = argv[1], argv[2:]
+    if (rest and rest[0] in ("-h", "--help")) or (cmd != "send" and "--help" in rest):
+        print(HELP.rstrip())
+        return 0
     opts = {}
     pos = []
     i = 0
@@ -548,7 +620,7 @@ def main(argv):
     elif cmd == "sessions" and not pos:
         cmd_sessions()
     else:
-        die(f"bad usage: hcs {' '.join(argv[1:])}")
+        die(f"bad usage: hcs {' '.join(argv[1:])}; run `hcs --help`")
     return 0
 
 
