@@ -1,0 +1,762 @@
+#!/usr/bin/env python3
+"""dsh-tty - bridge DeepSeek Harness (`dsh --profile acp`) over JSON-RPC stdio into an hc/interactive TTY."""
+import argparse
+import codecs
+import collections
+import json
+import os
+import queue
+import select
+import signal
+import subprocess
+import sys
+import termios
+import threading
+
+PASTE_START = b"\x1b[200~"
+PASTE_END = b"\x1b[201~"
+
+
+def sanitize_title(text):
+    return "".join(ch for ch in text if ch >= " " and ch != "\x7f")
+
+
+def preview_text(text, limit=160):
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 3] + "..."
+
+
+def parse_model_options(config_options):
+    """Extract (provider, model_id, opaque_value, label) entries from ACP configOptions."""
+    opt = next((o for o in config_options if o.get("id") == "model"), None)
+    if not opt:
+        return [], None
+    entries = []
+    for item in opt.get("options") or []:
+        sub = item.get("options")
+        group = item.get("group", "")
+        items = [(group, x) for x in sub] if isinstance(sub, list) else [("", item)]
+        for prov, entry in items:
+            val = entry.get("value", "")
+            p, m = prov, val
+            try:
+                parsed = json.loads(val)
+                if isinstance(parsed, list) and len(parsed) == 2:
+                    p, m = str(parsed[0]), str(parsed[1])
+            except (ValueError, TypeError):
+                pass
+            entries.append((p, m, val, entry.get("name", m)))
+    return entries, opt.get("currentValue")
+
+
+def resolve_model_value(config_options, target):
+    """Resolve user-supplied `--model` (provider/model, bare model id, or opaque value)."""
+    entries, _ = parse_model_options(config_options)
+    if not entries:
+        raise ValueError("ACP session advertised no selectable models")
+    for _, _, val, _ in entries:
+        if val == target:
+            return val
+    for prov, model_id, val, _ in entries:
+        if prov and f"{prov}/{model_id}" == target:
+            return val
+    bare = [(p, m, val) for p, m, val, _ in entries if m == target]
+    if len(bare) == 1:
+        return bare[0][2]
+    if len(bare) > 1:
+        choices = ", ".join(f"{p}/{m}" if p else m for p, m, _ in bare)
+        raise ValueError(f"ambiguous model {target!r}; use one of: {choices}")
+    avail = ", ".join(f"{p}/{m}" if p else m for p, m, _, _ in entries[:12])
+    suffix = "..." if len(entries) > 12 else ""
+    raise ValueError(f"unknown model {target!r}; available: {avail}{suffix}")
+
+
+def format_model_label(config_options):
+    entries, current = parse_model_options(config_options)
+    for prov, model_id, val, _ in entries:
+        if val == current:
+            return f"{prov}/{model_id}" if prov else model_id
+    return str(current or "default")
+
+
+def resolve_effort_value(config_options, effort):
+    opt = next((o for o in config_options if o.get("id") == "reasoning_effort"), None)
+    if not opt:
+        raise ValueError("active model does not support --effort (no reasoning_effort option)")
+    valid = [str(x.get("value", "")) for x in (opt.get("options") or [])]
+    if valid and effort not in valid:
+        raise ValueError(f"unsupported effort {effort!r}; choose from: {', '.join(valid)}")
+    return effort
+
+
+class AcpBridge:
+    """Thread-safe NDJSON-RPC client for `dsh --profile <profile>`."""
+
+    def __init__(self, proc, on_update, on_permission, on_exit):
+        self.proc = proc
+        self.on_update = on_update
+        self.on_permission = on_permission
+        self.on_exit = on_exit
+        self._write_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._next_id = 0
+        self._pending = {}
+        self._eof = False
+        self.stderr_tail = collections.deque(maxlen=20)
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+
+    def _send_json(self, obj):
+        line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._write_lock:
+            if self.proc.stdin is None or self.proc.stdin.closed:
+                raise BrokenPipeError("dsh stdin closed")
+            self.proc.stdin.write(line)
+            self.proc.stdin.flush()
+
+    def request(self, method, params, timeout=None):
+        with self._pending_lock:
+            if self._eof:
+                raise RuntimeError("dsh ACP process has exited")
+            self._next_id += 1
+            req_id = self._next_id
+            ev = threading.Event()
+            box = {}
+            self._pending[req_id] = (ev, box)
+        try:
+            self._send_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        except Exception:
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+            raise
+        if not ev.wait(timeout=timeout):
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+            raise TimeoutError(f"ACP {method} timed out")
+        if "eof" in box:
+            raise RuntimeError("dsh ACP connection closed")
+        return box["msg"]
+
+    def notify(self, method, params):
+        self._send_json({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def reply_result(self, req_id, result):
+        self._send_json({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    def reply_error(self, req_id, code, message):
+        self._send_json({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+    def _read_stderr(self):
+        try:
+            for raw in iter(self.proc.stderr.readline, b""):
+                text = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if text:
+                    self.stderr_tail.append(text)
+        except OSError:
+            pass
+
+    def _read_stdout(self):
+        try:
+            for raw in iter(self.proc.stdout.readline, b""):
+                text = raw.decode("utf-8", "replace").strip()
+                if not text:
+                    continue
+                try:
+                    msg = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if "id" in msg and "method" not in msg:
+                    with self._pending_lock:
+                        pair = self._pending.pop(msg["id"], None)
+                    if pair:
+                        ev, box = pair
+                        box["msg"] = msg
+                        ev.set()
+                elif "id" in msg and "method" in msg:
+                    self._handle_server_request(msg["id"], msg["method"], msg.get("params") or {})
+                elif msg.get("method") == "session/update":
+                    self.on_update(msg.get("params") or {})
+        finally:
+            with self._pending_lock:
+                self._eof = True
+                for ev, box in self._pending.values():
+                    box["eof"] = True
+                    ev.set()
+                self._pending.clear()
+            self.on_exit()
+
+    def _handle_server_request(self, req_id, method, params):
+        if method == "session/request_permission":
+            threading.Thread(
+                target=self._resolve_permission, args=(req_id, params), daemon=True
+            ).start()
+        else:
+            try:
+                self.reply_error(req_id, -32601, f"Method not found: {method}")
+            except OSError:
+                pass
+
+    def _resolve_permission(self, req_id, params):
+        try:
+            option_id = self.on_permission(params)
+            if option_id is None:
+                self.reply_result(req_id, {"outcome": {"outcome": "cancelled"}})
+            else:
+                self.reply_result(req_id, {"outcome": {"outcome": "selected", "optionId": option_id}})
+        except OSError:
+            pass
+
+
+class TerminalUI:
+    """TTY output formatter, OSC 7501 emitter, and prompt/permission loop."""
+
+    def __init__(self, skip_permissions):
+        self.skip_permissions = skip_permissions
+        self.out_lock = threading.Lock()
+        self.stream_mode = None  # None | "thought" | "message"
+        self.need_newline = False
+        self.wake_r, self.wake_w = os.pipe()
+        os.set_blocking(self.wake_r, False)
+        os.set_blocking(self.wake_w, False)
+        self.stop_event = threading.Event()
+        self.busy_event = threading.Event()
+        self.prompt_queue = queue.Queue()
+        self.perm_lock = threading.Lock()
+        self.perm_pending = None  # (event, box, summary)
+        self.client = None
+        self.session_id = None
+
+    def wake(self):
+        try:
+            os.write(self.wake_w, b"x")
+        except OSError:
+            pass
+
+    def drain_wake(self):
+        try:
+            while os.read(self.wake_r, 256):
+                pass
+        except BlockingIOError:
+            pass
+        except OSError:
+            pass
+
+    def write(self, text):
+        with self.out_lock:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+
+    def emit_status(self, state, kind=None):
+        seq = f"\x1b]7501;state={state}:app=dsh"
+        if kind:
+            seq += f":kind={kind}"
+        seq += "\x07"
+        self.write(seq)
+
+    def emit_title(self, title):
+        self.write(f"\x1b]2;{sanitize_title(title)}\x07")
+
+    def print_line(self, line):
+        with self.out_lock:
+            if self.need_newline:
+                sys.stdout.write("\n")
+                self.need_newline = False
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+            self.stream_mode = None
+
+    def on_update(self, params):
+        upd = params.get("update") or {}
+        kind = upd.get("sessionUpdate")
+        with self.out_lock:
+            if kind == "agent_thought_chunk":
+                text = (upd.get("content") or {}).get("text", "")
+                snip = preview_text(text, 160)
+                if snip:
+                    if self.need_newline:
+                        sys.stdout.write("\n")
+                    sys.stdout.write(f"\x1b[2m[thought] {snip}\x1b[0m\n")
+                    sys.stdout.flush()
+                    self.need_newline = False
+                    self.stream_mode = "thought"
+            elif kind == "tool_call":
+                if self.need_newline:
+                    sys.stdout.write("\n")
+                title = upd.get("title") or "tool"
+                raw = upd.get("rawInput")
+                arg_str = preview_text(json.dumps(raw, ensure_ascii=False) if not isinstance(raw, str) else raw, 140)
+                sys.stdout.write(f"\x1b[36m[tool] {title}\x1b[0m {arg_str}\n")
+                sys.stdout.flush()
+                self.need_newline = False
+                self.stream_mode = None
+            elif kind == "tool_call_update":
+                status = upd.get("status") or ""
+                if self.need_newline:
+                    sys.stdout.write("\n")
+                extra = ""
+                if status == "failed":
+                    parts = []
+                    for item in upd.get("content") or []:
+                        c = item.get("content") or {}
+                        if c.get("type") == "text" and c.get("text"):
+                            parts.append(c["text"])
+                    if parts:
+                        extra = " " + preview_text(" ".join(parts), 180)
+                sys.stdout.write(f"\x1b[2m[tool {status}]{extra}\x1b[0m\n")
+                sys.stdout.flush()
+                self.need_newline = False
+                self.stream_mode = None
+            elif kind == "agent_message_chunk":
+                content = upd.get("content") or {}
+                if content.get("type") == "text":
+                    text = content.get("text", "")
+                    if text:
+                        if self.stream_mode != "message" and self.need_newline:
+                            sys.stdout.write("\n")
+                        sys.stdout.write(text)
+                        sys.stdout.flush()
+                        self.need_newline = not text.endswith("\n")
+                        self.stream_mode = "message"
+
+    def on_permission(self, params):
+        if self.skip_permissions:
+            return "allow-once"
+        if not sys.stdin.isatty():
+            return "reject-once"
+        tc = params.get("toolCall") or {}
+        summary = tc.get("title") or tc.get("toolCallId") or "tool permission"
+        ev = threading.Event()
+        box = {}
+        with self.perm_lock:
+            self.perm_pending = (ev, box, summary)
+        self.emit_status("blocked", kind="permission")
+        self.write(f"\n[permission] Allow {summary}? [y/N] ")
+        self.wake()
+        ev.wait()
+        self.emit_status("working" if self.busy_event.is_set() else "idle")
+        return box.get("option_id")
+
+    def resolve_permission_input(self, answer):
+        with self.perm_lock:
+            pending = self.perm_pending
+            self.perm_pending = None
+        if pending is None:
+            return False
+        ev, box, _ = pending
+        ans = answer.strip().lower()
+        box["option_id"] = "allow-once" if ans in ("y", "yes") else "reject-once"
+        ev.set()
+        return True
+
+    def cancel_pending_permission(self):
+        with self.perm_lock:
+            pending = self.perm_pending
+            self.perm_pending = None
+        if pending is not None:
+            ev, box, _ = pending
+            box["option_id"] = None
+            ev.set()
+
+    def worker_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                text = self.prompt_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if text is None:
+                break
+            self.busy_event.set()
+            self.emit_status("working")
+            try:
+                resp = self.client.request(
+                    "session/prompt",
+                    {"sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]},
+                )
+                if "error" in resp:
+                    err = resp["error"]
+                    self.print_line(f"\n[error] {err.get('message', err)}")
+                    self.emit_status("error")
+                else:
+                    stop_reason = (resp.get("result") or {}).get("stopReason")
+                    if stop_reason == "cancelled":
+                        self.print_line("[cancelled]")
+                        self.emit_status("idle")
+                    else:
+                        if self.need_newline:
+                            self.write("\n")
+                            with self.out_lock:
+                                self.need_newline = False
+                        self.emit_status("done")
+            except Exception as exc:
+                self.print_line(f"\n[error] {exc}")
+                self.emit_status("error")
+            finally:
+                self.busy_event.clear()
+                self.stream_mode = None
+                if self.prompt_queue.empty() and not self.stop_event.is_set():
+                    self.write("> ")
+
+    def submit(self, text):
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        self.prompt_queue.put(cleaned)
+
+
+def consume_csi(raw_buf, idx):
+    """If raw_buf[idx:] is a complete CSI/SS3 sequence, return end index; None if incomplete."""
+    if idx + 1 >= len(raw_buf):
+        return None
+    nxt = raw_buf[idx + 1]
+    if nxt == ord("["):
+        j = idx + 2
+        while j < len(raw_buf):
+            b = raw_buf[j]
+            if 0x40 <= b <= 0x7E:
+                return j + 1
+            if not (0x20 <= b <= 0x3F):
+                return j + 1
+            j += 1
+        return None
+    if nxt == ord("O"):
+        return idx + 3 if idx + 2 < len(raw_buf) else None
+    return idx + 2
+
+
+def run_tty_loop(ui, client, session_id):
+    fd = sys.stdin.fileno()
+    old_termios = termios.tcgetattr(fd)
+    new_termios = termios.tcgetattr(fd)
+    new_termios[0] &= ~(termios.IXON | termios.ICRNL)
+    new_termios[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG | termios.IEXTEN)
+    new_termios[6][termios.VMIN] = 1
+    new_termios[6][termios.VTIME] = 0
+    termios.tcsetattr(fd, termios.TCSADRAIN, new_termios)
+    ui.write("\x1b[?2004h")
+
+    raw_buf = bytearray()
+    in_paste = False
+    paste_buf = bytearray()
+    line_chars = []
+    utf8_dec = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def flush_utf8():
+        tail = utf8_dec.decode(b"", final=True)
+        if tail:
+            line_chars.append(tail)
+
+    def submit_current():
+        flush_utf8()
+        text = "".join(line_chars)
+        line_chars.clear()
+        with ui.perm_lock:
+            has_perm = ui.perm_pending is not None
+        if has_perm:
+            ui.write("\n")
+            ui.resolve_permission_input(text)
+            return
+        if text.strip():
+            ui.write("\n")
+            ui.submit(text)
+        elif not ui.busy_event.is_set():
+            ui.write("\n> ")
+        else:
+            ui.write("\n")
+
+    try:
+        while not ui.stop_event.is_set():
+            timeout = 0.03 if (raw_buf and not in_paste and raw_buf[0] == 0x1B) else None
+            rlist, _, _ = select.select([fd, ui.wake_r], [], [], timeout)
+            if ui.wake_r in rlist:
+                ui.drain_wake()
+                if ui.stop_event.is_set():
+                    break
+            if fd in rlist:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                raw_buf.extend(chunk)
+            elif not raw_buf:
+                continue
+
+            while raw_buf and not ui.stop_event.is_set():
+                if in_paste:
+                    end_idx = raw_buf.find(PASTE_END)
+                    if end_idx != -1:
+                        paste_buf.extend(raw_buf[:end_idx])
+                        del raw_buf[: end_idx + len(PASTE_END)]
+                        in_paste = False
+                        text = paste_buf.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+                        paste_buf.clear()
+                        line_chars.extend(text)
+                        safe = text.replace("\x1b", "^[").replace("\n", "\n  ")
+                        ui.write(safe)
+                        continue
+                    keep = len(PASTE_END) - 1
+                    if len(raw_buf) > keep:
+                        paste_buf.extend(raw_buf[:-keep])
+                        del raw_buf[:-keep]
+                    break
+
+                if raw_buf[0] == 0x1B:
+                    if raw_buf.startswith(PASTE_START):
+                        del raw_buf[: len(PASTE_START)]
+                        in_paste = True
+                        paste_buf.clear()
+                        continue
+                    if len(raw_buf) < len(PASTE_START) and PASTE_START.startswith(raw_buf):
+                        if fd not in rlist:
+                            # Timed out waiting for paste prefix completion; parse as key/CSI.
+                            pass
+                        else:
+                            break
+                    end_idx = consume_csi(raw_buf, 0)
+                    if end_idx is None:
+                        if fd not in rlist:
+                            del raw_buf[0:1]
+                            continue
+                        break
+                    del raw_buf[:end_idx]
+                    continue
+
+                b = raw_buf[0]
+                if b == 0x03:  # Ctrl+C
+                    del raw_buf[0:1]
+                    line_chars.clear()
+                    utf8_dec.reset()
+                    with ui.perm_lock:
+                        has_perm = ui.perm_pending is not None
+                    if has_perm:
+                        ui.write("^C\n")
+                        ui.cancel_pending_permission()
+                    elif ui.busy_event.is_set():
+                        ui.write("^C\n")
+                        try:
+                            client.notify("session/cancel", {"sessionId": session_id})
+                        except OSError:
+                            pass
+                    else:
+                        ui.write("^C\n> ")
+                elif b == 0x04:  # Ctrl+D
+                    del raw_buf[0:1]
+                    with ui.perm_lock:
+                        has_perm = ui.perm_pending is not None
+                    if not line_chars and not ui.busy_event.is_set() and not has_perm:
+                        ui.write("\n")
+                        return
+                elif b in (0x0D, 0x0A):  # Enter
+                    del raw_buf[0:1]
+                    if b == 0x0D and raw_buf[:1] == b"\n":
+                        del raw_buf[0:1]
+                    submit_current()
+                elif b in (0x7F, 0x08):  # Backspace
+                    del raw_buf[0:1]
+                    if line_chars:
+                        line_chars.pop()
+                        ui.write("\b \b")
+                elif b == 0x15:  # Ctrl+U
+                    del raw_buf[0:1]
+                    line_chars.clear()
+                    utf8_dec.reset()
+                    ui.write("\r\x1b[K> ")
+                elif b < 0x20:
+                    del raw_buf[0:1]
+                    if b == 0x09:
+                        line_chars.append(" ")
+                        ui.write(" ")
+                else:
+                    i = 0
+                    while i < len(raw_buf) and raw_buf[i] >= 0x20 and raw_buf[i] != 0x7F:
+                        i += 1
+                    chunk_bytes = bytes(raw_buf[:i])
+                    del raw_buf[:i]
+                    decoded = utf8_dec.decode(chunk_bytes, final=False)
+                    if decoded:
+                        line_chars.extend(decoded)
+                        ui.write(decoded)
+    finally:
+        ui.write("\x1b[?2004l")
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_termios)
+
+
+def run_pipe_loop(ui):
+    for line in sys.stdin:
+        if ui.stop_event.is_set():
+            break
+        if line.strip():
+            ui.submit(line)
+    ui.prompt_queue.put(None)
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        prog="dsh-tty",
+        description="Bridge DeepSeek Harness (`dsh --profile acp`) over JSON-RPC stdio into an interactive/hc TTY.",
+    )
+    p.add_argument(
+        "--profile",
+        default=os.environ.get("HCS_DSH_PROFILE") or "acp",
+        help="dsh profile name to launch (default: $HCS_DSH_PROFILE or acp)",
+    )
+    p.add_argument("--model", help="model id or provider/model")
+    p.add_argument("--effort", help="reasoning effort level (via ACP reasoning_effort)")
+    p.add_argument("--name", help="terminal title (OSC 2)")
+    p.add_argument("--cwd", default=os.getcwd(), help="working directory for the session")
+    p.add_argument(
+        "--dangerously-skip-permissions",
+        "--approve",
+        dest="skip_permissions",
+        action="store_true",
+        help="set DSH_PERMISSION_MODE=danger-full-access and auto-approve permission prompts",
+    )
+    p.add_argument("prompt", nargs="?", help="optional initial prompt")
+    return p.parse_args(argv)
+
+
+def main(argv):
+    args = parse_args(argv)
+    if not os.path.isdir(args.cwd):
+        print(f"error: cwd is not a directory: {args.cwd}", file=sys.stderr)
+        return 1
+    real_cwd = os.path.realpath(args.cwd)
+    title = args.name or f"dsh ({os.path.basename(real_cwd) or real_cwd})"
+
+    env = os.environ.copy()
+    if args.skip_permissions:
+        env["DSH_PERMISSION_MODE"] = "danger-full-access"
+
+    try:
+        proc = subprocess.Popen(
+            ["dsh", "--profile", args.profile],
+            cwd=real_cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+    except FileNotFoundError:
+        print("error: `dsh` not found on PATH", file=sys.stderr)
+        return 1
+
+    ui = TerminalUI(args.skip_permissions)
+
+    def on_process_exit():
+        ui.stop_event.set()
+        ui.cancel_pending_permission()
+        ui.wake()
+
+    client = AcpBridge(proc, ui.on_update, ui.on_permission, on_process_exit)
+    ui.client = client
+
+    def on_signal(_signum, _frame):
+        ui.stop_event.set()
+        ui.cancel_pending_permission()
+        ui.wake()
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, on_signal)
+    if not sys.stdin.isatty():
+        signal.signal(signal.SIGINT, on_signal)
+
+    session_id = None
+    worker = None
+    try:
+        r_init = client.request(
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "dsh-tty", "version": "0.1.0"},
+            },
+            timeout=30,
+        )
+        if "error" in r_init:
+            raise RuntimeError(f"ACP initialize failed: {r_init['error']}")
+
+        r_new = client.request("session/new", {"cwd": real_cwd, "mcpServers": []}, timeout=30)
+        if "error" in r_new:
+            raise RuntimeError(f"ACP session/new failed: {r_new['error']}")
+        res_new = r_new["result"]
+        session_id = res_new["sessionId"]
+        ui.session_id = session_id
+        config_opts = res_new.get("configOptions") or []
+
+        if args.model:
+            val = resolve_model_value(config_opts, args.model)
+            r_mod = client.request(
+                "session/set_config_option",
+                {"sessionId": session_id, "configId": "model", "value": val},
+                timeout=15,
+            )
+            if "error" in r_mod:
+                raise RuntimeError(f"ACP set model failed: {r_mod['error']}")
+            config_opts = (r_mod.get("result") or {}).get("configOptions") or config_opts
+
+        if args.effort:
+            eff = resolve_effort_value(config_opts, args.effort)
+            r_eff = client.request(
+                "session/set_config_option",
+                {"sessionId": session_id, "configId": "reasoning_effort", "value": eff},
+                timeout=15,
+            )
+            if "error" in r_eff:
+                raise RuntimeError(f"ACP set reasoning_effort failed: {r_eff['error']}")
+            config_opts = (r_eff.get("result") or {}).get("configOptions") or config_opts
+
+        ui.emit_title(title)
+        model_label = format_model_label(config_opts)
+        ui.print_line(f"dsh-tty ({args.profile}, {model_label}) ready")
+        ui.write("> ")
+        ui.emit_status("idle")
+
+        worker = threading.Thread(target=ui.worker_loop, daemon=True)
+        worker.start()
+
+        if args.prompt:
+            ui.submit(args.prompt)
+
+        if sys.stdin.isatty():
+            run_tty_loop(ui, client, session_id)
+        else:
+            run_pipe_loop(ui)
+            worker.join()
+    except Exception as exc:
+        tail = " | ".join(client.stderr_tail)
+        detail = f"{exc} ({tail})" if tail else str(exc)
+        print(f"error: {detail}", file=sys.stderr)
+        return 1
+    finally:
+        ui.stop_event.set()
+        ui.cancel_pending_permission()
+        ui.prompt_queue.put(None)
+        if session_id and not ui.busy_event.is_set():
+            try:
+                client.request("session/close", {"sessionId": session_id}, timeout=2)
+            except Exception:
+                pass
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if worker and worker.is_alive():
+            worker.join(timeout=1)
+        for fd_close in (ui.wake_r, ui.wake_w):
+            try:
+                os.close(fd_close)
+            except OSError:
+                pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

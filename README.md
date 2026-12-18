@@ -7,14 +7,14 @@ that stays alive and can be watched, attached to and steered by a person.
 waits, and collects the result. In the herdr GUI the session appears as one space with one tab per
 worker. The orchestrating agent stays outside hc and drives everything through `hcs`.
 
-Workers can be pig, pi, Claude Code or Codex. They run with permissions bypassed; the orchestrator
+Workers can be pig, pi, Claude Code, Codex, Antigravity CLI (agy) or DeepSeek Harness (dsh). They run with permissions bypassed; the orchestrator
 reviews scope, acceptance and results before merging anything.
 
 ## Requirements
 
 - `hc` (herdr-core) 0.1.23 or later on PATH. The herdr GUI is optional.
 - `python3` (standard library only).
-- At least one worker agent on PATH: `pig`, `pi`, `claude` or `codex`.
+- At least one worker agent on PATH: `pig`, `pi`, `claude`, `codex`, `agy` or `dsh-tty` (with `dsh` on PATH; e.g. link `hc-workers/scripts/dsh-tty` into `~/.local/bin/dsh-tty`).
 - Workers reach their models over the network. `--sandbox` restricts where a worker can write, not
   its network access.
 
@@ -31,7 +31,8 @@ ln -s "$PWD/hc-workers" ~/.agents/skills/hc-workers
 ```
 
 pig and pi read `~/.agents/skills/`, Claude Code reads `~/.claude/skills/`, Codex reads
-`~/.codex/skills/`.
+`~/.codex/skills/`, Antigravity CLI reads `~/.gemini/config/skills/` (plus workspace `.agents/skills/`),
+and DeepSeek Harness reads `~/.dsh/skills/`.
 
 ## Use
 

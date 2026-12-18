@@ -1,7 +1,7 @@
 # AGENTS.md
 
 `hc-workers` is a skill: `hc-workers/SKILL.md` plus the `hcs` script. It lets an agent outside hc
-hand sub-tasks to pig / pi / Claude Code / Codex terminals, one herdr tab per worker.
+hand sub-tasks to pig / pi / Claude Code / Codex / agy / dsh terminals, one herdr tab per worker.
 `docs/hc-workers/NOTES.md` holds the decisions and the verified facts behind it.
 
 ## Read first
@@ -25,12 +25,12 @@ hand sub-tasks to pig / pi / Claude Code / Codex terminals, one herdr tab per wo
 
 - The control plane is `hc` and `hcs`. `herdr-app` is the user's window.
 - Writes go to this repository, `/tmp/hc-sub/<sid>/` and hc labels. Leave `~/.config/herdr-*` and
-  the agents' own config directories (`~/.codex`, `~/.claude`, `~/.pig`, `~/.pi`) untouched.
+  the agents' own config directories (`~/.codex`, `~/.claude`, `~/.pig`, `~/.pi`, `~/.gemini`, `~/.dsh`) untouched.
 - Clean up only terminals carrying this session's `hcsub=<sid>` label.
 
 ## Conventions
 
-- `hcs` is one file, standard library only.
+- `hcs` and `dsh-tty` are single-file Python scripts, standard library only.
 - Its output is read by a model: one line per fact, no terminal screens on stdout.
 - `hcs --help` is self-contained (workflow, command syntax, task book format, failure recovery);
   `SKILL.md` stays a thin pointer plus orchestrator judgement.

@@ -25,21 +25,30 @@ AGENTS = {
     ],
     "pig": ["pig", "--approve"],
     "pi": ["pi", "--approve"],
+    "agy": ["agy", "--no-server", "--dangerously-skip-permissions"],
+    "dsh": ["dsh-tty", "--dangerously-skip-permissions"],
 }
 
-EFFORT_FLAG = {"pig": "--thinking", "pi": "--thinking", "claude": "--effort"}
+EFFORT_FLAG = {
+    "pig": "--thinking",
+    "pi": "--thinking",
+    "claude": "--effort",
+    "agy": "--effort",
+    "dsh": "--effort",
+}
 
 SANDBOX_PROFILE = (
     "(version 1)(allow default)(deny file-write*)"
     '(allow file-write* (subpath "{cwd}") (subpath "/private/tmp")'
     ' (subpath "/private/var/folders") (subpath "/dev")'
     ' (subpath "{home}/.pig") (subpath "{home}/.pi") (subpath "{home}/.claude") (subpath "{home}/.codex")'
+    ' (subpath "{home}/.gemini") (subpath "{home}/.dsh")'
     ' (subpath "{home}/.cache") (subpath "{home}/Library/Caches")'
     ' (subpath "{home}/Library/Application Support"))'
 )
 
 
-HELP = """hcs - orchestrate subagents (pig, claude, codex, pi) in live hc terminals.
+HELP = """hcs - orchestrate subagents (pig, claude, codex, pi, agy, dsh) in live hc terminals.
 Workers run unattended with permissions bypassed; hcs + hc are the control plane.
 Output: one line per fact (no terminal screens). State & results: /tmp/hc-sub/<sid>/
 Exit: 0 ok, 1 error, 2 not-ready / missing result / review or merge failed.
@@ -73,8 +82,8 @@ Commands:
       Create session <name>-<4hex> + root terminal (herdr GUI space unless HCS_NO_GUI=1).
   hcs spawn <sid> <n> <cwd> [options]   (reads task book on stdin)
       Start worker <n> (unique task id like 1, 2; not all/any), pass startup gates, send book.
-      --agent pig|claude|codex|pi   worker agent (default: pig)
-      --model <m>                   model name (pig/pi: use provider/model if ambiguous)
+      --agent pig|claude|codex|pi|agy|dsh  worker agent (default: pig)
+      --model <m>                   model name (pig/pi/dsh: use provider/model if ambiguous; agy: see agy models)
       --effort <level>              thinking/reasoning effort (e.g. low, medium, high)
       --read-only                   no git repo needed; worker told not to edit; skips git/accept
       --sandbox                     macOS sandbox-exec: writes limited to <cwd>, /tmp, caches;
@@ -118,7 +127,7 @@ Recovery:
   not-ready / blocked       `hc read <addr>` to inspect; send one key at a time with
                             `hc keys <addr> <key>` and re-read; `hc kill <addr>` if stuck.
   not-ready exited code=1   Read the printed screen tail (e.g. ambiguous --model on pig/pi).
-  pi stuck in normal TUI    Missing herdr-agent-state extension; rerun on pig/claude/codex.
+  pi stuck in normal TUI    Missing herdr-agent-state extension; rerun on pig/claude/codex/agy/dsh.
   result missing (exit 2)   Run the printed `hcs send` follow-up, then `hcs wait`.
   review fail (exit 2)      Do not merge; fix via `hcs send` + `wait`, or drop and report.
   merge untracked conflict  Clean or commit untracked files in --repo, then retry `hcs merge`.
@@ -126,6 +135,7 @@ Recovery:
 
 Environment:
   HCS_NO_GUI=1              Omit herdr.space label (keep terminals hidden from herdr GUI).
+  HCS_DSH_PROFILE           dsh profile for --agent dsh (default: acp).
 """
 
 
@@ -223,6 +233,12 @@ def wait_ready(addr, timeout):
         if st == "idle":
             return True, ""
         screen = read_screen(addr)
+        if "Do you trust the contents of this project?" in screen and "Yes, I trust this folder" in screen:
+            if "> Yes, I trust this folder" not in screen:
+                return False, "gate agy trust: unexpected cursor"
+            hc("keys", addr, "enter")
+            time.sleep(1.0)
+            continue
         if "trust this folder" in screen:
             if not select_yes(addr, "Yes, I trust this folder"):
                 return False, "gate trust: keys not confirmed"
@@ -358,9 +374,22 @@ def cmd_spawn(sid, n, agent, cwd, read_only, timeout, sandbox, model=None, effor
         f.write(book)
 
     argv = list(AGENTS[agent])
-    if agent in ("pig", "pi"):
+    if agent in ("pig", "pi", "dsh"):
         slug = re.sub(r"[^a-z0-9]+", "-", fields["goal"].lower()).strip("-")[:24] or "task"
         argv += ["--name", f"{n} {slug}"]
+    if agent == "agy":
+        real_cwd = os.path.realpath(cwd)
+        trusted = [cwd] if real_cwd == cwd else [cwd, real_cwd]
+        agy_settings = {
+            "trustedWorkspaces": trusted,
+            "allowNonWorkspaceAccess": True,
+            "artifactReviewPolicy": "always-proceed",
+            "agentMode": "accept-edits",
+            "enableTerminalSandbox": False,
+            "editorMode": "default",
+            "showFeedbackSurvey": False,
+        }
+        argv += ["--settings", json.dumps(agy_settings, separators=(",", ":"))]
     if model:
         argv += ["--model", model]
     if effort:

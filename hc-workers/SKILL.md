@@ -1,6 +1,6 @@
 ---
 name: hc-workers
-description: Run sub-tasks in parallel by delegating them to pig / Claude Code / Codex / pi terminals that hc keeps alive, each visible as a tab in the herdr GUI, while this agent stays outside hc and drives everything through the `hcs` script. Use only when the user explicitly asks to split work into parallel subagents (拆任务 / 并行 / 子任务 / swarm); never to parallelize on your own.
+description: Run sub-tasks in parallel by delegating them to pig / Claude Code / Codex / pi / agy / dsh terminals that hc keeps alive, each visible as a tab in the herdr GUI, while this agent stays outside hc and drives everything through the `hcs` script. Use only when the user explicitly asks to split work into parallel subagents (拆任务 / 并行 / 子任务 / swarm); never to parallelize on your own.
 ---
 
 # hc workers
